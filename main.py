@@ -46,6 +46,9 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 print(f"Using device: {DEVICE}")
 
+# np.trapz was renamed to np.trapezoid in NumPy 2.0 and later removed entirely.
+_trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+
 
 def _best_f1_threshold_from_scores(y_true, y_score):
     """Return threshold maximizing F1 on validation scores."""
@@ -185,7 +188,7 @@ def compute_aupro(
         fprs_s = np.concatenate([fprs_s, [fpr_limit]])
         pros_s = np.concatenate([pros_s, [pros_s[-1]]])
 
-    aupro = np.trapz(pros_s, fprs_s) / fpr_limit
+    aupro = _trapz(pros_s, fprs_s) / fpr_limit
     return float(aupro)
 
 
