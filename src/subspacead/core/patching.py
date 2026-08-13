@@ -93,6 +93,7 @@ def _process_single_image_patched(
             args.docrop,
             use_clahe=args.use_clahe,
             dino_saliency_layer=args.dino_saliency_layer,
+            bg_mask_method=args.bg_mask_method,
         )
 
         scores = calculate_anomaly_scores(

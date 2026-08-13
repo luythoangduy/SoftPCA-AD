@@ -1,4 +1,5 @@
 import logging
+import os
 import torch
 from transformers import AutoImageProcessor, AutoModel
 import cv2
@@ -8,13 +9,41 @@ from PIL import Image
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _get_hf_token():
+    """Resolves an HF_TOKEN from the environment, falling back to a Kaggle Secret.
+
+    Never logs or returns the token in any exception message.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return token
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        token = UserSecretsClient().get_secret("HF_TOKEN")
+    except Exception:
+        token = None
+    if token:
+        os.environ["HF_TOKEN"] = token
+    return token
+
+
 class FeatureExtractor:
     """Encapsulates the feature extraction model and logic."""
 
     def __init__(self, model_ckpt: str):
         logging.info(f"Loading feature extraction model: {model_ckpt}...")
-        self.processor = AutoImageProcessor.from_pretrained(model_ckpt)
-        self.model = AutoModel.from_pretrained(model_ckpt).eval().to(DEVICE)
+        hf_token = _get_hf_token()
+        if "dinov3" in model_ckpt.lower() and not hf_token:
+            raise RuntimeError(
+                "DINOv3 requires Hugging Face gated-model access. "
+                "Add a Kaggle Secret named HF_TOKEN and make sure your Hugging Face "
+                "account has access to the DINOv3 model."
+            )
+        self.processor = AutoImageProcessor.from_pretrained(model_ckpt, token=hf_token)
+        self.model = (
+            AutoModel.from_pretrained(model_ckpt, token=hf_token).eval().to(DEVICE)
+        )
         try:
             self.model.set_attn_implementation("eager")
             logging.info("Set model attention implementation to 'eager'.")
@@ -144,6 +173,7 @@ class FeatureExtractor:
         docrop: bool = False,
         use_clahe: bool = False,
         dino_saliency_layer: int = 0,
+        bg_mask_method: str = None,
     ):
         """
         Extracts, aggregates features, and computes saliency from a batch of images.
@@ -176,13 +206,14 @@ class FeatureExtractor:
         ).to(DEVICE)
 
         # 2. Model Inference
+        need_attentions = bg_mask_method == "dino_saliency"
         outputs = self.model(
-            **inputs, output_hidden_states=True, output_attentions=True
+            **inputs, output_hidden_states=True, output_attentions=need_attentions
         )
         hidden_states = outputs.hidden_states
-        attentions = outputs.attentions
+        attentions = outputs.attentions if need_attentions else None
 
-        if attentions is None:
+        if need_attentions and attentions is None:
             raise ValueError(
                 "Attention weights are None. Model may be using Flash Attention. "
                 "Check transformers version or model compatibility."
@@ -198,16 +229,19 @@ class FeatureExtractor:
         batch_size = inputs.pixel_values.shape[0]
 
         # 4. Saliency Mask Extraction
-        saliency_mask = self._get_saliency_mask(
-            attentions,
-            dino_saliency_layer,
-            num_reg,
-            drop_front,
-            n_expected,
-            batch_size,
-            h_p,
-            w_p,
-        )
+        if need_attentions:
+            saliency_mask = self._get_saliency_mask(
+                attentions,
+                dino_saliency_layer,
+                num_reg,
+                drop_front,
+                n_expected,
+                batch_size,
+                h_p,
+                w_p,
+            )
+        else:
+            saliency_mask = np.zeros((batch_size, h_p, w_p), dtype=np.float32)
 
         # 5. Feature Aggregation
         fused_tokens = self._aggregate_layers(

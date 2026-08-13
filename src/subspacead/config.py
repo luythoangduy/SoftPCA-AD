@@ -149,6 +149,15 @@ def get_args():
         help="Use Kernel PCA instead of standard PCA.",
     )
     pca_group.add_argument(
+        "--stable_recon",
+        action="store_true",
+        help="Enable stability-weighted PCA reconstruction: fits a second independent "
+        "PCA subspace from an independent augmentation realization of the few-shot "
+        "support set and weights reconstruction components by their directional "
+        "overlap (q) between the two subspaces. Default behavior is unchanged when "
+        "this flag is absent.",
+    )
+    pca_group.add_argument(
         "--kernel_pca_kernel",
         type=str,
         default="rbf",

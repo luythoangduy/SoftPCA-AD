@@ -61,6 +61,9 @@ def pca_reconstruct(X: np.ndarray, pca: dict, drop_k: int = 0) -> np.ndarray:
             Z[:] = 0.0
         else:
             Z[:, :drop_k] = 0.0
+    if "recon_weights" in pca:
+        w = np.asarray(pca["recon_weights"], dtype=X.dtype)
+        Z = Z * w[None, :]
     X_recon = (Z @ C.T) + mu
     return X_recon
 

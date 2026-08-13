@@ -233,6 +233,9 @@ def main():
             aug_str = "".join(sorted([a[0] for a in args.aug_list]))
             run_name += f"_aug{args.aug_count}x{aug_str}"
 
+    if args.stable_recon:
+        run_name += "_stable"
+
     run_name += f"_seed{args.seed}"
 
     args.outdir = os.path.join(args.outdir, run_name)
@@ -351,6 +354,7 @@ def main():
                 args.docrop,
                 use_clahe=args.use_clahe,
                 dino_saliency_layer=args.dino_saliency_layer,
+                bg_mask_method=args.bg_mask_method,
             )
             feature_dim = temp_tokens.shape[-1]
             tokens_per_patch = h_p * w_p
@@ -412,6 +416,7 @@ def main():
                                 args.docrop,
                                 use_clahe=args.use_clahe,
                                 dino_saliency_layer=args.dino_saliency_layer,
+                                bg_mask_method=args.bg_mask_method,
                             )
                             tokens_flat = tokens_batch.reshape(-1, feature_dim)
 
@@ -473,6 +478,7 @@ def main():
                 args.docrop,
                 use_clahe=args.use_clahe,
                 dino_saliency_layer=args.dino_saliency_layer,
+                bg_mask_method=args.bg_mask_method,
             )
             feature_dim = temp_tokens.shape[-1]
             num_aug_multiplier = (1 + args.aug_count) if aug_transform else 1
@@ -510,6 +516,7 @@ def main():
                         args.docrop,
                         use_clahe=args.use_clahe,
                         dino_saliency_layer=args.dino_saliency_layer,
+                        bg_mask_method=args.bg_mask_method,
                     )
                     tokens_flat = tokens_batch.reshape(-1, feature_dim)
 
@@ -583,6 +590,10 @@ def main():
                 gamma=args.kernel_pca_gamma,
             )
             pca_params = pca_model.fit(all_train_tokens)
+            if args.stable_recon:
+                logging.warning(
+                    "--stable_recon is not supported with --use_kernel_pca. Ignoring."
+                )
         else:
             pca_model = PCAModel(k=args.pca_dim, ev=args.pca_ev, whiten=args.whiten)
             pca_params = pca_model.fit(
@@ -591,6 +602,34 @@ def main():
                 total_tokens,
                 num_batches,
             )
+
+            if args.stable_recon:
+                logging.info(
+                    "--stable_recon: fitting a second independent PCA subspace from "
+                    "an independent augmentation realization for stability weighting..."
+                )
+                pca_model_2 = PCAModel(k=args.pca_dim, ev=args.pca_ev, whiten=args.whiten)
+                pca_params_2 = pca_model_2.fit(
+                    feature_generator,
+                    feature_dim,
+                    total_tokens,
+                    num_batches,
+                )
+
+                C1 = pca_params["components"]
+                C2 = pca_params_2["components"]
+                overlap = C1.T @ C2
+                q = np.sum(overlap**2, axis=1)
+                q = np.clip(q, 0.0, 1.0)
+                pca_params["recon_weights"] = q
+
+                logging.info(
+                    f"Stability weights q — min: {q.min():.4f}, mean: {q.mean():.4f}, "
+                    f"median: {np.median(q):.4f}, max: {q.max():.4f}, std: {q.std():.4f}"
+                )
+                np.save(
+                    os.path.join(args.outdir, f"{category}_recon_weights_q.npy"), q
+                )
 
         # 2. Determine PR-optimal F1 thresholds (if validation set exists)
         if val_paths:
@@ -667,6 +706,7 @@ def main():
                         args.docrop,
                         use_clahe=args.use_clahe,
                         dino_saliency_layer=args.dino_saliency_layer,
+                        bg_mask_method=args.bg_mask_method,
                     )
                     b, _, _, c = tokens.shape
                     tokens_reshaped = tokens.reshape(b * h_p * w_p, c)
@@ -898,6 +938,7 @@ def main():
                         args.docrop,
                         use_clahe=args.use_clahe,
                         dino_saliency_layer=args.dino_saliency_layer,
+                        bg_mask_method=args.bg_mask_method,
                     )
                     # A minimal version of the scoring
                     _scores = calculate_anomaly_scores(
@@ -995,6 +1036,7 @@ def main():
                     args.docrop,
                     use_clahe=args.use_clahe,
                     dino_saliency_layer=args.dino_saliency_layer,
+                    bg_mask_method=args.bg_mask_method,
                 )
                 b, _, _, c = tokens.shape
                 tokens_reshaped = tokens.reshape(b * h_p * w_p, c)
