@@ -1,12 +1,20 @@
+import contextlib
+import io
 import logging
 import os
 import torch
+import torchvision.transforms as T
 from transformers import AutoImageProcessor, AutoModel
 import cv2
 import numpy as np
 from PIL import Image
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ImageNet stats used by the official DINOv3 README's `make_transform` for the
+# LVD-1689M-pretrained backbones (facebookresearch/dinov3, torch.hub path).
+_DINOV3_HUB_MEAN = (0.485, 0.456, 0.406)
+_DINOV3_HUB_STD = (0.229, 0.224, 0.225)
 
 
 def _get_hf_token():
@@ -28,30 +36,133 @@ def _get_hf_token():
     return token
 
 
+def _get_dinov3_weights():
+    """Resolves a Meta DINOv3 gated-download credential (a presigned URL or local
+    checkpoint path, obtained from https://ai.meta.com after requesting access)
+    from the environment or a Kaggle Secret named DINOV3_WEIGHTS_URL.
+
+    This is a separate access system from Hugging Face gating. Never logs or
+    returns the credential in any exception message.
+    """
+    weights = os.environ.get("DINOV3_WEIGHTS_URL")
+    if weights:
+        return weights
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        weights = UserSecretsClient().get_secret("DINOV3_WEIGHTS_URL")
+    except Exception:
+        weights = None
+    if weights:
+        os.environ["DINOV3_WEIGHTS_URL"] = weights
+    return weights
+
+
+def _dinov3_hub_entrypoint(model_ckpt: str) -> str:
+    """Maps an HF-style DINOv3 checkpoint id to its facebookresearch/dinov3
+    torch.hub entrypoint name, e.g.
+    'facebook/dinov3-vitb16-pretrain-lvd1689m' -> 'dinov3_vitb16'.
+    """
+    parts = model_ckpt.split("/")[-1].split("-")
+    if len(parts) >= 2 and parts[0] == "dinov3":
+        return f"{parts[0]}_{parts[1]}"
+    return "_".join(parts)
+
+
 class FeatureExtractor:
     """Encapsulates the feature extraction model and logic."""
 
     def __init__(self, model_ckpt: str):
         logging.info(f"Loading feature extraction model: {model_ckpt}...")
+        is_dinov3 = "dinov3" in model_ckpt.lower()
         hf_token = _get_hf_token()
-        if "dinov3" in model_ckpt.lower() and not hf_token:
-            raise RuntimeError(
-                "DINOv3 requires Hugging Face gated-model access. "
-                "Add a Kaggle Secret named HF_TOKEN and make sure your Hugging Face "
-                "account has access to the DINOv3 model."
+        dinov3_weights = _get_dinov3_weights() if is_dinov3 else None
+
+        if is_dinov3 and not hf_token and dinov3_weights:
+            # No HF access, but a Meta gated-download credential is available:
+            # fall back to loading the raw checkpoint via facebookresearch/dinov3's
+            # torch.hub entrypoint instead of the Hugging Face Hub.
+            self.backend = "dinov3_hub"
+            hub_entrypoint = _dinov3_hub_entrypoint(model_ckpt)
+            logging.info(
+                f"No HF_TOKEN found; loading '{hub_entrypoint}' via torch.hub using "
+                "the Meta DINOv3 gated-download credential instead."
             )
-        self.processor = AutoImageProcessor.from_pretrained(model_ckpt, token=hf_token)
-        self.model = (
-            AutoModel.from_pretrained(model_ckpt, token=hf_token).eval().to(DEVICE)
-        )
-        try:
-            self.model.set_attn_implementation("eager")
-            logging.info("Set model attention implementation to 'eager'.")
-        except AttributeError:
-            logging.warning(
-                "Could not set attention implementation. Saliency masking might fail."
+            self.processor = None
+            # torch.hub prints the weights URL verbatim (it embeds the download
+            # credential as a query string) via sys.stdout.write(...); suppress
+            # stdout/stderr for this call, and never chain the raw exception
+            # (its message/traceback may also contain the URL).
+            _null_out, _null_err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(_null_out), contextlib.redirect_stderr(
+                    _null_err
+                ):
+                    self.model = (
+                        torch.hub.load(
+                            "facebookresearch/dinov3",
+                            hub_entrypoint,
+                            source="github",
+                            weights=dinov3_weights,
+                        )
+                        .eval()
+                        .to(DEVICE)
+                    )
+            except Exception:
+                raise RuntimeError(
+                    f"Failed to load DINOv3 via torch.hub (entrypoint "
+                    f"'{hub_entrypoint}'). Check that the DINOV3_WEIGHTS_URL "
+                    "Kaggle Secret holds a valid, unexpired presigned URL (or "
+                    "local checkpoint path)."
+                ) from None
+        else:
+            if is_dinov3 and not hf_token:
+                raise RuntimeError(
+                    "DINOv3 requires gated-model access. Provide one of:\n"
+                    "  - a Hugging Face token: add a Kaggle Secret named HF_TOKEN "
+                    "(after requesting access on the model's Hugging Face page), or\n"
+                    "  - a Meta DINOv3 download credential: add a Kaggle Secret "
+                    "named DINOV3_WEIGHTS_URL with the presigned URL (or local "
+                    "checkpoint path) obtained from https://ai.meta.com."
+                )
+            self.backend = "hf"
+            self.processor = AutoImageProcessor.from_pretrained(
+                model_ckpt, token=hf_token
             )
+            self.model = (
+                AutoModel.from_pretrained(model_ckpt, token=hf_token).eval().to(DEVICE)
+            )
+            try:
+                self.model.set_attn_implementation("eager")
+                logging.info("Set model attention implementation to 'eager'.")
+            except AttributeError:
+                logging.warning(
+                    "Could not set attention implementation. Saliency masking might fail."
+                )
         logging.info("Model loaded successfully.")
+
+    def _hub_preprocess(self, pil_imgs: list, res: int, docrop: bool) -> torch.Tensor:
+        """Resizes/normalizes images for the raw torch.hub DINOv3 backbone, matching
+        the official DINOv3 README's `make_transform` (ImageNet mean/std)."""
+        if docrop:
+            resize_res = int(res / 0.875)
+            tf = T.Compose(
+                [
+                    T.Resize((resize_res, resize_res)),
+                    T.CenterCrop((res, res)),
+                    T.ToTensor(),
+                    T.Normalize(_DINOV3_HUB_MEAN, _DINOV3_HUB_STD),
+                ]
+            )
+        else:
+            tf = T.Compose(
+                [
+                    T.Resize((res, res)),
+                    T.ToTensor(),
+                    T.Normalize(_DINOV3_HUB_MEAN, _DINOV3_HUB_STD),
+                ]
+            )
+        return torch.stack([tf(img.convert("RGB")) for img in pil_imgs]).to(DEVICE)
 
     def _apply_clahe(self, pil_imgs: list) -> list:
         """Applies CLAHE to a list of PIL images."""
@@ -188,60 +299,87 @@ class FeatureExtractor:
         if use_clahe:
             pil_imgs = self._apply_clahe(pil_imgs)
 
-        if docrop:
-            resize_res = int(res / 0.875)
-            size = {"height": resize_res, "width": resize_res}
-            crop_size = {"height": res, "width": res}
-        else:
-            size = {"height": res, "width": res}
-            crop_size = {"height": res, "width": res}
-
-        inputs = self.processor(
-            images=pil_imgs,
-            return_tensors="pt",
-            do_resize=True,
-            size=size,
-            do_center_crop=docrop,
-            crop_size=crop_size,
-        ).to(DEVICE)
-
-        # 2. Model Inference
         need_attentions = bg_mask_method == "dino_saliency"
-        outputs = self.model(
-            **inputs, output_hidden_states=True, output_attentions=need_attentions
-        )
-        hidden_states = outputs.hidden_states
-        attentions = outputs.attentions if need_attentions else None
 
-        if need_attentions and attentions is None:
-            raise ValueError(
-                "Attention weights are None. Model may be using Flash Attention. "
-                "Check transformers version or model compatibility."
+        if self.backend == "dinov3_hub":
+            if need_attentions:
+                raise ValueError(
+                    "bg_mask_method='dino_saliency' is not supported with the Meta "
+                    "torch.hub DINOv3 backend (no attention outputs available). "
+                    "Use the Hugging Face backend (set HF_TOKEN) or omit "
+                    "--bg_mask_method."
+                )
+
+            # 2. Model Inference (raw torch.hub backbone)
+            pixel_values = self._hub_preprocess(pil_imgs, res, docrop)
+            ps = self.model.patch_size
+            h_p, w_p = res // ps, res // ps
+            n_expected = h_p * w_p
+            batch_size = pixel_values.shape[0]
+            drop_front = 0  # get_intermediate_layers already strips CLS/storage tokens
+
+            # Fetch every block's (already CLS/storage-token-free) patch tokens so
+            # negative --layers indices select the same blocks as the HF backend.
+            hidden_states = self.model.get_intermediate_layers(
+                pixel_values, n=list(range(len(self.model.blocks)))
             )
 
-        # 3. Setup Parameters
-        cfg = self.model.config
-        ps = cfg.patch_size
-        num_reg = getattr(cfg, "num_register_tokens", 0)
-        drop_front = 1 + num_reg  # CLS token + register tokens
-        h_p, w_p = res // ps, res // ps
-        n_expected = h_p * w_p
-        batch_size = inputs.pixel_values.shape[0]
-
-        # 4. Saliency Mask Extraction
-        if need_attentions:
-            saliency_mask = self._get_saliency_mask(
-                attentions,
-                dino_saliency_layer,
-                num_reg,
-                drop_front,
-                n_expected,
-                batch_size,
-                h_p,
-                w_p,
-            )
-        else:
+            # 4. Saliency Mask Extraction (unsupported for this backend)
             saliency_mask = np.zeros((batch_size, h_p, w_p), dtype=np.float32)
+        else:
+            if docrop:
+                resize_res = int(res / 0.875)
+                size = {"height": resize_res, "width": resize_res}
+                crop_size = {"height": res, "width": res}
+            else:
+                size = {"height": res, "width": res}
+                crop_size = {"height": res, "width": res}
+
+            inputs = self.processor(
+                images=pil_imgs,
+                return_tensors="pt",
+                do_resize=True,
+                size=size,
+                do_center_crop=docrop,
+                crop_size=crop_size,
+            ).to(DEVICE)
+
+            # 2. Model Inference
+            outputs = self.model(
+                **inputs, output_hidden_states=True, output_attentions=need_attentions
+            )
+            hidden_states = outputs.hidden_states
+            attentions = outputs.attentions if need_attentions else None
+
+            if need_attentions and attentions is None:
+                raise ValueError(
+                    "Attention weights are None. Model may be using Flash Attention. "
+                    "Check transformers version or model compatibility."
+                )
+
+            # 3. Setup Parameters
+            cfg = self.model.config
+            ps = cfg.patch_size
+            num_reg = getattr(cfg, "num_register_tokens", 0)
+            drop_front = 1 + num_reg  # CLS token + register tokens
+            h_p, w_p = res // ps, res // ps
+            n_expected = h_p * w_p
+            batch_size = inputs.pixel_values.shape[0]
+
+            # 4. Saliency Mask Extraction
+            if need_attentions:
+                saliency_mask = self._get_saliency_mask(
+                    attentions,
+                    dino_saliency_layer,
+                    num_reg,
+                    drop_front,
+                    n_expected,
+                    batch_size,
+                    h_p,
+                    w_p,
+                )
+            else:
+                saliency_mask = np.zeros((batch_size, h_p, w_p), dtype=np.float32)
 
         # 5. Feature Aggregation
         fused_tokens = self._aggregate_layers(
