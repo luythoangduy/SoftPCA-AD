@@ -218,3 +218,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Local data and experiment outputs
+datasets/
+results/
+results_*/

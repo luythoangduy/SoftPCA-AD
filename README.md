@@ -160,6 +160,43 @@ python main.py \
     --outdir results/debug_run
 ```
 
+### Spiking (SNN) Backbone
+
+`--snn` converts the DINOv2 backbone into a spiking neural network without any training: integrate-and-fire neurons are placed at the input of every matrix multiplication, and their thresholds are calibrated block by block on a few normal training images (2 per category). See `docs/snn_dinov2_subspacead.docx` for the architecture, formulas and code walkthrough.
+
+```bash
+python main.py \
+    --dataset_name mvtec_ad \
+    --dataset_path datasets/mvtec-ad \
+    --model_ckpt facebook/dinov2-with-registers-base \
+    --image_res 448 \
+    --layers="-4,-5,-6,-7,-8,-9" \
+    --batch_size 4 \
+    --snn --snn_T 32 --snn_attn_t_scale 4 --snn_mu 16 \
+    --outdir results/snn
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--snn_T` | 16 | number of time steps |
+| `--snn_mu` | 0 | mu-law (log) spike code; 0 = linear rate code |
+| `--snn_attn_t_scale` | 1 | time-step multiplier for the attention-map neurons |
+| `--snn_calibration` | `layerwise` | `layerwise` (sequential, output-aware) or `percentile` |
+| `--snn_no_bias_comp` | off | disable the per-block expectation compensation |
+| `--snn_analog_nodes` | — | node types kept analog, e.g. `attn` |
+| `--snn_max_spikes` | 1 | spikes per neuron and step (> 1: integer IF) |
+| `--snn_calib_per_category` | 2 | normal images per category used for calibration |
+
+MVTec-AD, 15 categories, full-shot, `dinov2-with-registers-base` at 448 px (PCA fit on 80% of the training images):
+
+| Backbone | I-AUROC | P-AUROC | AU-PRO |
+| --- | --- | --- | --- |
+| ANN | 98.36 | 98.15 | 95.02 |
+| SNN, T=32, linear code | 95.62 | 98.46 | 94.76 |
+| SNN, T=32, mu=16 | 98.29 | 98.25 | 95.09 |
+
+The SNN is simulated in closed form under a constant input current per neuron (the rate-coded, layer-wise equivalent of a quantized ANN); LayerNorm, softmax and GELU stay analog. Analysis and energy tools (`pip install -e ".[snn]"` for NeuroBench) live in `tools/snn_*.py`, and `notebooks/snn_dinov2_colab.ipynb` runs the pipeline on Google Colab.
+
 ## Benchmark Results
 
 ### Few-Shot (Image AUROC)
