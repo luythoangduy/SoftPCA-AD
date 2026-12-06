@@ -25,6 +25,9 @@ Compared methods (all on the same patch features and post-processing):
     self_ridge    FastRecon-style ridge self-reconstruction (key = value)
     rd_ridge      ridge reverse distillation, key = shallow features
     rd_ridge_ctx  ridge reverse distillation, key = shallow + neighbour context
+    knn_rd_ridge  knn + rd_ridge: each patch score is z-scored with its own
+                  leave-one-block-out distribution on the normal shots
+                  (no test statistics), then the two are summed
 
 Usage:
     python tools/ridge_rd_fewshot.py --categories bottle,cable,screw --shots 1,2,4 --seeds 0,1,2
@@ -53,7 +56,7 @@ from snn_common import CATEGORICAL, DEVICE, INK, Preprocessor, gt_mask, mvtec_te
 
 PIX = 224  # resolution of the maps used for pixel metrics
 ALL_CATEGORIES = "bottle,cable,capsule,carpet,grid,hazelnut,leather,metal_nut,pill,screw,tile,toothbrush,transistor,wood,zipper"
-METHODS = ["pca", "knn", "self_ridge", "rd_ridge", "rd_ridge_ctx"]
+METHODS = ["pca", "knn", "self_ridge", "rd_ridge", "rd_ridge_ctx", "knn_rd_ridge"]
 
 
 def parse_args():
@@ -172,6 +175,8 @@ class RidgeAttention:
         self.alpha = alpha.float()
         self.scale = loo.pow(2).mean(0).sqrt().float().clamp_min(1e-6) if balance else torch.ones(V.shape[1], device=V.device)
         self.rel_lam = (self.lam / s.mean()).item()
+        # held-out scores of the normal patches, in the same units as score()
+        self.loo_scores = (loo.float() / self.scale).pow(2).mean(-1).sqrt()
 
     def _kernel(self, A, B):
         if self.kernel == "linear":
@@ -215,9 +220,10 @@ def fit_detectors(mem, grid, methods, args):
         info["pca_k"] = P_.shape[0]
         det["pca"] = lambda t, mu=mu, P_=P_: ((t["mid"] - mu) - ((t["mid"] - mu) @ P_.T) @ P_).norm(dim=-1)
 
+    bank = F.normalize(mid, dim=-1)
+    knn = lambda t: 1 - (F.normalize(t["mid"], dim=-1) @ bank.T).amax(-1)  # noqa: E731
     if "knn" in methods:
-        bank = F.normalize(mid, dim=-1)
-        det["knn"] = lambda t, bank=bank: 1 - (F.normalize(t["mid"], dim=-1) @ bank.T).amax(-1)
+        det["knn"] = knn
 
     def ridge(key_fn, val_name, tag):
         kz = Standardizer(key_fn(mem), balance)
@@ -226,15 +232,38 @@ def fit_detectors(mem, grid, methods, args):
         vals = vz(mem[val_name]).reshape(-1, vz.mu.numel())
         ra = RidgeAttention(keys, vals, blocks, args.kernel, balance)
         info[f"{tag}_rel_lam"] = ra.rel_lam
-        return lambda t: ra.score(kz(key_fn(t)), vz(t[val_name]))
+        return (lambda t: ra.score(kz(key_fn(t)), vz(t[val_name]))), ra
 
     if "self_ridge" in methods:
-        det["self_ridge"] = ridge(lambda f: f["mid"], "mid", "self_ridge")
-    if "rd_ridge" in methods:
-        det["rd_ridge"] = ridge(lambda f: f["key"], "value", "rd_ridge")
+        det["self_ridge"] = ridge(lambda f: f["mid"], "mid", "self_ridge")[0]
+    if "rd_ridge" in methods or "knn_rd_ridge" in methods:
+        rd, ra = ridge(lambda f: f["key"], "value", "rd_ridge")
+        if "rd_ridge" in methods:
+            det["rd_ridge"] = rd
     if "rd_ridge_ctx" in methods:
-        det["rd_ridge_ctx"] = ridge(lambda f: torch.cat([f["key"], neighbour_context(f["value"], grid)], -1), "value", "rd_ridge_ctx")
+        det["rd_ridge_ctx"] = ridge(lambda f: torch.cat([f["key"], neighbour_context(f["value"], grid)], -1), "value", "rd_ridge_ctx")[0]
+    if "knn_rd_ridge" in methods:
+        # z-score both with their own held-out distribution on the normal shots
+        k_mu, k_sd = robust_stats(knn_block_scores(bank, blocks))
+        r_mu, r_sd = robust_stats(ra.loo_scores)
+        det["knn_rd_ridge"] = lambda t: (knn(t) - k_mu) / k_sd + (rd(t) - r_mu) / r_sd
     return det, info
+
+
+def knn_block_scores(bank, blocks):
+    """kNN distance of every normal patch to the memory without its own block."""
+    out = torch.empty(bank.shape[0], device=bank.device)
+    for b in blocks:
+        sims = bank[b] @ bank.T
+        sims[:, b] = -1.0
+        out[b] = 1 - sims.amax(-1)
+    return out
+
+
+def robust_stats(x):
+    """Median and MAD-based scale (robust to the few outlying normal patches)."""
+    med = x.median()
+    return med, ((x - med).abs().median() * 1.4826).clamp_min(1e-6)
 
 
 def to_maps(scores, grid, res):
