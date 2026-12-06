@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 import logging
-from subspacead.utils.common import topk_mean
+from ..utils.common import topk_mean
 
 
 def aggregate_image_score(anomaly_map: np.ndarray, method: str) -> float:
