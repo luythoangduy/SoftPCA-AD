@@ -15,5 +15,9 @@ dependencies = [
     "anomalib"
 ]
 
+[project.optional-dependencies]
+# Analysis and energy tools for the spiking backbone (tools/snn_*.py).
+snn = ["neurobench", "snntorch", "matplotlib", "scikit-learn", "pandas"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
