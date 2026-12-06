@@ -9,6 +9,16 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .snn import (
+    calibrate_thresholds,
+    configure_neurons,
+    convert_dinov2_to_snn,
+    layerwise_calibrate,
+    set_exact_simulation,
+    set_snn_mode,
+    spiking_nodes,
+)
+
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ImageNet stats used by the official DINOv3 README's `make_transform` for the
@@ -163,6 +173,76 @@ class FeatureExtractor:
                 ]
             )
         return torch.stack([tf(img.convert("RGB")) for img in pil_imgs]).to(DEVICE)
+
+    def _hf_preprocess(self, pil_imgs: list, res: int, docrop: bool):
+        """Resizes/normalizes images with the Hugging Face image processor."""
+        if docrop:
+            resize_res = int(res / 0.875)
+            size = {"height": resize_res, "width": resize_res}
+            crop_size = {"height": res, "width": res}
+        else:
+            size = {"height": res, "width": res}
+            crop_size = {"height": res, "width": res}
+
+        return self.processor(
+            images=pil_imgs,
+            return_tensors="pt",
+            do_resize=True,
+            size=size,
+            do_center_crop=docrop,
+            crop_size=crop_size,
+        ).to(DEVICE)
+
+    @torch.no_grad()
+    def enable_snn(
+        self,
+        calib_imgs: list,
+        res: int,
+        docrop: bool,
+        T: int,
+        calibration: str = "layerwise",
+        bias_comp: bool = True,
+        attn_t_scale: float = 1.0,
+        analog_nodes: tuple = (),
+        max_spikes: int = 1,
+        mu: float = 0.0,
+        batch_size: int = 4,
+    ):
+        """Converts the backbone into an SNN with T timesteps (linear rate code,
+        or mu-law code when mu > 0) and calibrates its firing thresholds on
+        `calib_imgs` (normal PIL images). Subsequent `extract_tokens` calls
+        return SNN features."""
+        if self.backend != "hf":
+            raise ValueError("SNN conversion is only supported for the HF backend.")
+        convert_dinov2_to_snn(self.model)
+        configure_neurons(self.model, max_spikes=max_spikes, t_scale={"attn": attn_t_scale}, mu=mu)
+        batches = [
+            self._hf_preprocess(calib_imgs[i : i + batch_size], res, docrop).pixel_values
+            for i in range(0, len(calib_imgs), batch_size)
+        ]
+        if calibration == "percentile":
+            calibrate_thresholds(self.model, batches, 99.99, 99.5)
+        else:
+            layerwise_calibrate(
+                self.model,
+                batches,
+                T,
+                bias_correction=bias_comp,
+                analog_types=tuple(analog_nodes),
+            )
+        set_snn_mode(self.model, "snn", T=T)
+        # Constant-input IF dynamics have an exact closed form; use it for speed.
+        set_exact_simulation(self.model, False)
+        for node in spiking_nodes(self.model).values():
+            node.count_spikes = False
+            if node.type in analog_nodes:
+                node.mode = "ann"
+        logging.info(
+            f"Backbone converted to SNN: T={T}, calibration={calibration}, "
+            f"bias_comp={bias_comp}, attn_t_scale={attn_t_scale}, "
+            f"analog_nodes={list(analog_nodes)}, max_spikes={max_spikes}, mu={mu:g}, "
+            f"calibrated on {len(calib_imgs)} images."
+        )
 
     def _apply_clahe(self, pil_imgs: list) -> list:
         """Applies CLAHE to a list of PIL images."""
@@ -327,22 +407,7 @@ class FeatureExtractor:
             # 4. Saliency Mask Extraction (unsupported for this backend)
             saliency_mask = np.zeros((batch_size, h_p, w_p), dtype=np.float32)
         else:
-            if docrop:
-                resize_res = int(res / 0.875)
-                size = {"height": resize_res, "width": resize_res}
-                crop_size = {"height": res, "width": res}
-            else:
-                size = {"height": res, "width": res}
-                crop_size = {"height": res, "width": res}
-
-            inputs = self.processor(
-                images=pil_imgs,
-                return_tensors="pt",
-                do_resize=True,
-                size=size,
-                do_center_crop=docrop,
-                crop_size=crop_size,
-            ).to(DEVICE)
+            inputs = self._hf_preprocess(pil_imgs, res, docrop)
 
             # 2. Model Inference
             outputs = self.model(

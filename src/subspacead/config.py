@@ -289,6 +289,60 @@ def get_args():
         help="Run in batched zero-shot mode, fitting PCA on the test set.",
     )
 
+    snn_group = parser.add_argument_group("Spiking (ANN-to-SNN) Backbone Arguments")
+    snn_group.add_argument(
+        "--snn",
+        action="store_true",
+        help="Convert the DINOv2 backbone to a rate-coded SNN (training-free).",
+    )
+    snn_group.add_argument(
+        "--snn_T", type=int, default=16, help="Number of SNN timesteps."
+    )
+    snn_group.add_argument(
+        "--snn_calibration",
+        type=str,
+        default="layerwise",
+        choices=["percentile", "layerwise"],
+        help="Threshold calibration: per-channel percentile, or sequential "
+        "layer-wise (MSE / output-aware) calibration.",
+    )
+    snn_group.add_argument(
+        "--snn_no_bias_comp",
+        action="store_true",
+        help="Disable the per-block expectation compensation (layerwise only).",
+    )
+    snn_group.add_argument(
+        "--snn_attn_t_scale",
+        type=float,
+        default=1.0,
+        help="Timestep multiplier for the attention-map neurons.",
+    )
+    snn_group.add_argument(
+        "--snn_analog_nodes",
+        type=str,
+        default="",
+        help="Comma-separated node types kept analog (ln1,q,k,v,attn,ctx,ln2,gelu).",
+    )
+    snn_group.add_argument(
+        "--snn_max_spikes",
+        type=int,
+        default=1,
+        help="Integer IF (I-LIF): spikes a neuron may emit per timestep.",
+    )
+    snn_group.add_argument(
+        "--snn_mu",
+        type=float,
+        default=0.0,
+        help="mu-law (log) spike code factor; 0 = linear rate code. "
+        "mu=16 matches the ANN on MVTec AD at T=32.",
+    )
+    snn_group.add_argument(
+        "--snn_calib_per_category",
+        type=int,
+        default=2,
+        help="Normal training images per category used for threshold calibration.",
+    )
+
     args = parser.parse_args()
     return args
 

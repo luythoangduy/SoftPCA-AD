@@ -242,6 +242,19 @@ def main():
         if args.recon_weight_mode != "continuous":
             run_name += f"-{args.recon_weight_mode}{args.recon_weight_frac}"
 
+    if args.snn:
+        run_name += f"_snn-T{args.snn_T}-{args.snn_calibration}"
+        if args.snn_calibration == "layerwise" and not args.snn_no_bias_comp:
+            run_name += "-comp"
+        if args.snn_attn_t_scale != 1.0:
+            run_name += f"-attnx{args.snn_attn_t_scale:g}"
+        if args.snn_analog_nodes:
+            run_name += f"-analog_{args.snn_analog_nodes.replace(',', '+')}"
+        if args.snn_max_spikes > 1:
+            run_name += f"-D{args.snn_max_spikes}"
+        if args.snn_mu > 0:
+            run_name += f"-mu{args.snn_mu:g}"
+
     run_name += f"_seed{args.seed}"
 
     args.outdir = os.path.join(args.outdir, run_name)
@@ -278,6 +291,28 @@ def main():
                 for f in Path(args.dataset_path).iterdir()
                 if f.is_dir() and f.name != "split_csv"
             ]
+        )
+
+    if args.snn:
+        # Calibrate once on a few normal training images from every category.
+        calib_paths = []
+        rng = random.Random(args.seed)
+        for category in categories:
+            train = get_dataset_handler(
+                args.dataset_name, args.dataset_path, category
+            ).get_train_paths()
+            calib_paths += rng.sample(train, min(args.snn_calib_per_category, len(train)))
+        extractor.enable_snn(
+            [Image.open(p).convert("RGB") for p in calib_paths],
+            args.image_res,
+            args.docrop,
+            T=args.snn_T,
+            calibration=args.snn_calibration,
+            bias_comp=not args.snn_no_bias_comp,
+            attn_t_scale=args.snn_attn_t_scale,
+            analog_nodes=tuple(t for t in args.snn_analog_nodes.split(",") if t),
+            max_spikes=args.snn_max_spikes,
+            mu=args.snn_mu,
         )
 
     # Main loop
