@@ -189,13 +189,25 @@ class IFNeuron(nn.Module):
 
 
 class SpikingSelfAttention(nn.Module):
-    """Dinov2SelfAttention with spiking Q, K, V, attention map and context."""
+    """DINOv2 self-attention with spiking Q, K, V, attention map and context.
+
+    Handles both Hugging Face layouts: the older Dinov2SelfAttention
+    (query/key/value; the output projection is applied by the parent's
+    `output.dense`) and the newer attention module (q_proj/k_proj/v_proj/o_proj,
+    transformers >= 5.2x), whose output projection is applied here.
+    """
 
     def __init__(self, orig: nn.Module, layer_idx: int):
         super().__init__()
-        self.query, self.key, self.value = orig.query, orig.key, orig.value
+        if hasattr(orig, "q_proj"):
+            self.query, self.key, self.value = orig.q_proj, orig.k_proj, orig.v_proj
+            self.out_proj = orig.o_proj
+            self.head_dim = orig.head_dim
+        else:
+            self.query, self.key, self.value = orig.query, orig.key, orig.value
+            self.out_proj = None
+            self.head_dim = orig.attention_head_size
         self.num_heads = orig.num_attention_heads
-        self.head_dim = orig.attention_head_size
         self.scaling = orig.scaling
         p = f"layer{layer_idx}"
         self.sn_q = IFNeuron(f"{p}.q")
@@ -209,7 +221,7 @@ class SpikingSelfAttention(nn.Module):
         B, N, _ = x.shape
         return x.view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs):
+    def forward(self, hidden_states: torch.Tensor, attention_mask=None, **kwargs):
         q = self._heads(self.sn_q(self.query(hidden_states)))
         k = self._heads(self.sn_k(self.key(hidden_states)))
         v = self._heads(self.sn_v(self.value(hidden_states)))
@@ -221,8 +233,8 @@ class SpikingSelfAttention(nn.Module):
             self.sn_attn.collected.append((probs[:, :, rows].detach(), v.detach()))
             raise _StopForward
         probs = self.sn_attn(probs)
-        ctx = (probs @ v).transpose(1, 2).reshape(hidden_states.shape)
-        return self.sn_ctx(ctx), probs
+        ctx = self.sn_ctx((probs @ v).transpose(1, 2).reshape(hidden_states.shape))
+        return (ctx if self.out_proj is None else self.out_proj(ctx)), probs
 
 
 class SpikingMLP(nn.Module):
@@ -234,7 +246,9 @@ class SpikingMLP(nn.Module):
 
     def __init__(self, orig: nn.Module, layer_idx: int):
         super().__init__()
-        self.fc1, self.activation, self.fc2 = orig.fc1, orig.activation, orig.fc2
+        self.fc1, self.fc2 = orig.fc1, orig.fc2
+        # `activation` in older transformers releases, `activation_fn` in newer ones
+        self.activation = orig.activation_fn if hasattr(orig, "activation_fn") else orig.activation
         self.sn_gelu = IFNeuron(f"layer{layer_idx}.gelu")
         self.register_buffer("bias_comp", None)
         self.apply_comp = False
@@ -253,7 +267,10 @@ def convert_dinov2_to_snn(model: nn.Module) -> nn.Module:
             raise NotImplementedError("SwiGLU DINOv2 variants are not supported.")
         layer.norm1 = nn.Sequential(layer.norm1, IFNeuron(f"layer{i}.ln1"))
         layer.norm2 = nn.Sequential(layer.norm2, IFNeuron(f"layer{i}.ln2"))
-        layer.attention.attention = SpikingSelfAttention(layer.attention.attention, i)
+        if hasattr(layer.attention, "q_proj"):  # transformers >= 5.2x layout
+            layer.attention = SpikingSelfAttention(layer.attention, i)
+        else:
+            layer.attention.attention = SpikingSelfAttention(layer.attention.attention, i)
         layer.mlp = SpikingMLP(layer.mlp, i)
     return model
 

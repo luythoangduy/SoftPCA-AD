@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from snn_common import CATEGORICAL, DEVICE, INK_2, Preprocessor, mvtec_test, mvtec_train, plt, save  # noqa: E402
 from subspacead.core.snn import (  # noqa: E402
+    SpikingSelfAttention,
     configure_neurons,
     convert_dinov2_to_snn,
     layerwise_calibrate,
@@ -134,21 +135,35 @@ def wrap_step_linears(model):
     nodes = spiking_nodes(model)
     wrappers = []
     for i, layer in enumerate(model.encoder.layer):
-        att = layer.attention.attention
+        att = next(m for m in layer.modules() if isinstance(m, SpikingSelfAttention))
         for name in ("query", "key", "value"):
             setattr(att, name, StepLinear(getattr(att, name), nodes[f"layer{i}.ln1"]))
             wrappers.append(getattr(att, name))
-        layer.attention.output.dense = StepLinear(layer.attention.output.dense, nodes[f"layer{i}.ctx"])
+        if att.out_proj is not None:  # newer transformers layout: o_proj lives in the attention
+            att.out_proj = StepLinear(att.out_proj, nodes[f"layer{i}.ctx"])
+            wrappers.append(att.out_proj)
+        else:
+            layer.attention.output.dense = StepLinear(layer.attention.output.dense, nodes[f"layer{i}.ctx"])
+            wrappers.append(layer.attention.output.dense)
         layer.mlp.fc1 = StepLinear(layer.mlp.fc1, nodes[f"layer{i}.ln2"])
         layer.mlp.fc2 = StepLinear(layer.mlp.fc2, nodes[f"layer{i}.gelu"])
-        wrappers += [layer.attention.output.dense, layer.mlp.fc1, layer.mlp.fc2]
+        wrappers += [layer.mlp.fc1, layer.mlp.fc2]
     return wrappers
 
 
 # ============================================================================ counting
 
 
-GROUP = {"query": "Q/K/V proj", "key": "Q/K/V proj", "value": "Q/K/V proj", "dense": "attn out proj", "fc1": "MLP fc1", "fc2": "MLP fc2", "projection": "patch embed"}
+GROUP = {
+    "query": "Q/K/V proj",
+    "key": "Q/K/V proj",
+    "value": "Q/K/V proj",
+    "dense": "attn out proj",
+    "out_proj": "attn out proj",
+    "fc1": "MLP fc1",
+    "fc2": "MLP fc2",
+    "projection": "patch embed",
+}
 
 
 def hook_free(mod):
