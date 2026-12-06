@@ -33,12 +33,45 @@ from torch.utils.checkpoint import checkpoint
 KINDS = ("linear", "ridge", "linear_knn", "ridge_knn")
 
 
+def spd_inverse(A):
+    """Batched inverse of small symmetric positive definite matrices (Gauss-Jordan,
+    which needs no pivoting for them). Plain tensor operations on purpose: the batched
+    torch.linalg.solve crashed on Colab with an illegal memory access inside MAGMA
+    (magma_sgetrf_batched)."""
+    A = A.clone()
+    for i in range(A.shape[-1]):
+        pivot = A[..., i, i].clone().unsqueeze(-1)
+        row, col = A[..., i, :] / pivot, A[..., :, i].clone()
+        A.addcmul_(col.unsqueeze(-1), row.unsqueeze(-2), value=-1)
+        A[..., i, :] = row
+        A[..., :, i] = -col / pivot
+        A[..., i, i] = 1 / pivot.squeeze(-1)
+    return A
+
+
+class SPDSolve(torch.autograd.Function):
+    """X = A^-1 B with the implicit gradient dB = A^-1 dX, dA = -dB X^T."""
+
+    @staticmethod
+    def forward(ctx, A, B):
+        inv = spd_inverse(A)
+        X = inv @ B
+        ctx.save_for_backward(inv, X)
+        return X
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        inv, X = ctx.saved_tensors
+        grad_B = inv @ grad
+        return -grad_B @ X.transpose(-2, -1), grad_B
+
+
 def ridge_solve(gram, rhs, lam):
     """(gram + lam * mean eigenvalue * I)^-1 rhs, batched."""
     ridge = lam * gram.diagonal(dim1=-2, dim2=-1).mean(-1)
     eye = torch.eye(gram.shape[-1], device=gram.device, dtype=gram.dtype)
-    # linalg.solve rather than Cholesky: its backward needs a single extra solve.
-    return torch.linalg.solve(gram + ridge[..., None, None] * eye, rhs)
+    return SPDSolve.apply(gram + ridge[..., None, None] * eye, rhs)
 
 
 class DecoderAttention(nn.Module):
