@@ -158,6 +158,22 @@ def get_args():
         "this flag is absent.",
     )
     pca_group.add_argument(
+        "--recon_weight_mode",
+        type=str,
+        default="continuous",
+        choices=["continuous", "keep_high_q", "keep_low_q"],
+        help="Only used with --stable_recon. 'continuous' applies q as a soft per-"
+        "component weight (default). 'keep_high_q'/'keep_low_q' instead zero out all "
+        "but the top/bottom --recon_weight_frac components by q, for ablating whether "
+        "detection performance is concentrated in high- or low-stability directions.",
+    )
+    pca_group.add_argument(
+        "--recon_weight_frac",
+        type=float,
+        default=0.25,
+        help="Fraction of components kept in 'keep_high_q'/'keep_low_q' recon_weight_mode.",
+    )
+    pca_group.add_argument(
         "--kernel_pca_kernel",
         type=str,
         default="rbf",
@@ -275,3 +291,4 @@ def get_args():
 
     args = parser.parse_args()
     return args
+

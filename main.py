@@ -1,4 +1,5 @@
 import os
+import json
 import math
 import logging
 import time
@@ -238,6 +239,8 @@ def main():
 
     if args.stable_recon:
         run_name += "_stable"
+        if args.recon_weight_mode != "continuous":
+            run_name += f"-{args.recon_weight_mode}{args.recon_weight_frac}"
 
     run_name += f"_seed{args.seed}"
 
@@ -624,15 +627,78 @@ def main():
                 overlap = C1.T @ C2
                 q = np.sum(overlap**2, axis=1)
                 q = np.clip(q, 0.0, 1.0)
-                pca_params["recon_weights"] = q
 
+                # Rank sanity check: under a null model where C2 is a random k2-dim
+                # subspace independent of a fixed direction in C1, the expected overlap
+                # is E[q_i] ~= k2 / D regardless of whether that direction is "real"
+                # normal-appearance structure or augmentation noise. If observed q sits
+                # close to this null baseline, high q is likely an artifact of PCA
+                # retaining too large a rank (k1/k2 too close to D), not genuine
+                # cross-realization stability.
+                D = feature_dim
+                k1 = pca_params["k"]
+                k2 = pca_params_2["k"]
+                null_q = k2 / D
+                q_mean = float(q.mean())
+                q_median = float(np.median(q))
                 logging.info(
-                    f"Stability weights q — min: {q.min():.4f}, mean: {q.mean():.4f}, "
-                    f"median: {np.median(q):.4f}, max: {q.max():.4f}, std: {q.std():.4f}"
+                    f"[{category}] Stable-recon rank check — D={D}, k1={k1}, k2={k2}, "
+                    f"k2/D={null_q:.4f} (null-model E[q] under random subspace overlap)"
                 )
+                logging.info(
+                    f"[{category}] Stability weights q — min: {q.min():.4f}, mean: {q_mean:.4f}, "
+                    f"median: {q_median:.4f}, max: {q.max():.4f}, std: {q.std():.4f}"
+                )
+                logging.info(
+                    f"[{category}] q vs null baseline — mean(q)-k2/D = {q_mean - null_q:+.4f}, "
+                    f"median(q)-k2/D = {q_median - null_q:+.4f} "
+                    "(near zero => q is likely explained by rank alone, not real stability signal)"
+                )
+
+                if args.recon_weight_mode == "continuous":
+                    weights = q
+                else:
+                    order = np.argsort(q)  # ascending: low-q first
+                    n_keep = max(1, int(round(len(q) * args.recon_weight_frac)))
+                    weights = np.zeros_like(q)
+                    if args.recon_weight_mode == "keep_high_q":
+                        weights[order[-n_keep:]] = 1.0
+                    else:  # keep_low_q
+                        weights[order[:n_keep]] = 1.0
+                    logging.info(
+                        f"[{category}] recon_weight_mode={args.recon_weight_mode}: "
+                        f"keeping {n_keep}/{len(q)} components (frac={args.recon_weight_frac})."
+                    )
+                pca_params["recon_weights"] = weights
+
                 np.save(
                     os.path.join(args.outdir, f"{category}_recon_weights_q.npy"), q
                 )
+                with open(
+                    os.path.join(args.outdir, f"{category}_stable_recon_meta.json"), "w"
+                ) as f:
+                    json.dump(
+                        {
+                            "category": category,
+                            "seed": args.seed,
+                            "D": D,
+                            "k1": k1,
+                            "k2": k2,
+                            "k2_over_D": null_q,
+                            "q_min": float(q.min()),
+                            "q_mean": q_mean,
+                            "q_median": q_median,
+                            "q_max": float(q.max()),
+                            "q_std": float(q.std()),
+                            "q_mean_minus_null": q_mean - null_q,
+                            "q_median_minus_null": q_median - null_q,
+                            "recon_weight_mode": args.recon_weight_mode,
+                            "recon_weight_frac": args.recon_weight_frac,
+                            "aug_count": args.aug_count,
+                        },
+                        f,
+                        indent=2,
+                    )
 
         # 2. Determine PR-optimal F1 thresholds (if validation set exists)
         if val_paths:
